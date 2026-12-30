@@ -48,6 +48,28 @@ try:
 except ImportError:
     serial = None
 
+def _get_available_serial_ports():
+    """列出系统当前可用串口，返回 (设备名, 显示文本) 列表。"""
+    if serial is None:
+        return []
+    try:
+        from serial.tools import list_ports
+        ports = []
+        for info in list_ports.comports():
+            device = str(info.device).strip()
+            if not device:
+                continue
+            description = str(getattr(info, "description", "") or "").strip()
+            if not description or description.lower() in ("n/a", "unknown"):
+                label = device
+            else:
+                label = f"{device} - {description}"
+            ports.append((device, label))
+        return sorted(ports, key=lambda item: item[0].lower())
+    except Exception as exc:
+        logger.warning("枚举系统串口失败: %s", exc)
+        return []
+
 from PySide6.QtCore import Qt, QTimer, Signal, QObject
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -2188,6 +2210,9 @@ class ConnectionConfigDialog(QWidget):
 
     def _build_ui(self):
         layout = QGridLayout(self)
+        layout.setHorizontalSpacing(12)
+        layout.setColumnMinimumWidth(0, 86)
+        layout.setColumnStretch(1, 1)
 
         layout.addWidget(QLabel("连接类型:"), 0, 0)
         self.cmb_type = QComboBox()
@@ -2204,19 +2229,21 @@ class ConnectionConfigDialog(QWidget):
         layout.addWidget(self.edit_host, 2, 1)
 
         self.lbl_serial_port = QLabel("串口:")
-        self.edit_serial_port = QLineEdit("COM1")
+        self.cmb_serial_port = QComboBox()
         layout.addWidget(self.lbl_serial_port, 2, 0)
-        layout.addWidget(self.edit_serial_port, 2, 1)
+        layout.addWidget(self.cmb_serial_port, 2, 1)
 
-        layout.addWidget(QLabel("端口/波特率:"), 3, 0)
+        self.lbl_port_baud = QLabel("端口:")
         self.spin_port = QSpinBox()
         self.spin_port.setRange(1, 65535)
+        layout.addWidget(self.lbl_port_baud, 3, 0)
         layout.addWidget(self.spin_port, 3, 1)
 
         self.lbl_baudrate = QLabel("波特率:")
         self.cmb_baudrate = QComboBox()
         self.cmb_baudrate.addItems(["2400", "4800", "9600", "19200", "38400", "57600", "115200"])
         self.cmb_baudrate.setCurrentText("9600")
+        self.cmb_baudrate.setMinimumContentsLength(8)
         layout.addWidget(self.lbl_baudrate, 3, 0)
         layout.addWidget(self.cmb_baudrate, 3, 1)
 
@@ -2252,10 +2279,10 @@ class ConnectionConfigDialog(QWidget):
 
         layout.addLayout(_make_ok_cancel_layout(self, self._on_ok), 7, 0, 1, 2)
 
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(420)
 
     @_safe_event
-    def _on_type_changed(self):
+    def _on_type_changed(self, *_args):
         conn_type = self.cmb_type.currentText()
         is_modbus_tcp = conn_type == "Modbus TCP"
         is_modbus_rtu = conn_type == "Modbus RTU"
@@ -2267,7 +2294,22 @@ class ConnectionConfigDialog(QWidget):
         self.lbl_host.setVisible(is_modbus_tcp or is_keyence)
         self.edit_host.setVisible(is_modbus_tcp or is_keyence)
         self.lbl_serial_port.setVisible(is_serial)
-        self.edit_serial_port.setVisible(is_serial)
+        self.cmb_serial_port.setVisible(is_serial)
+        self.lbl_port_baud.setVisible(is_modbus_tcp or is_keyence)
+        self.lbl_port_baud.setText("端口:" if is_modbus_tcp or is_keyence else "")
+
+        if is_serial:
+            self.cmb_serial_port.blockSignals(True)
+            self.cmb_serial_port.clear()
+            available_ports = _get_available_serial_ports()
+            if available_ports:
+                for device, label in available_ports:
+                    self.cmb_serial_port.addItem(label, device)
+                self.cmb_serial_port.setEnabled(True)
+            else:
+                self.cmb_serial_port.addItem("未检测到可用串口")
+                self.cmb_serial_port.setEnabled(False)
+            self.cmb_serial_port.blockSignals(False)
 
         self.spin_port.setVisible(is_modbus_tcp or is_keyence)
         self.lbl_baudrate.setVisible(is_serial)
@@ -2305,8 +2347,12 @@ class ConnectionConfigDialog(QWidget):
             }
         elif conn_type_text == "Modbus RTU":
             conn_type = "modbus_rtu"
+            port = str(self.cmb_serial_port.currentData() or "").strip()
+            if not port:
+                QMessageBox.warning(self, "警告", "未检测到可用串口，请连接设备后重试")
+                return
             params = {
-                "port": self.edit_serial_port.text().strip(),
+                "port": port,
                 "baudrate": int(self.cmb_baudrate.currentText()),
                 "slave_id": self.spin_slave.value(),
                 "parity": self.cmb_parity.currentText(),
@@ -2315,8 +2361,12 @@ class ConnectionConfigDialog(QWidget):
             }
         elif conn_type_text == "Modbus ASCII":
             conn_type = "modbus_ascii"
+            port = str(self.cmb_serial_port.currentData() or "").strip()
+            if not port:
+                QMessageBox.warning(self, "警告", "未检测到可用串口，请连接设备后重试")
+                return
             params = {
-                "port": self.edit_serial_port.text().strip(),
+                "port": port,
                 "baudrate": int(self.cmb_baudrate.currentText()),
                 "slave_id": self.spin_slave.value(),
                 "parity": self.cmb_parity.currentText(),
@@ -2859,8 +2909,30 @@ class MainWindow(QMainWindow):
         self.btn_save_cfg = QPushButton("💾 保存配置")
         self.btn_load_cfg = QPushButton("📂 加载配置")
 
-        self.btn_start.setStyleSheet("background-color: #a6e3a1; font-weight: bold; padding: 6px 16px;")
-        self.btn_stop.setStyleSheet("background-color: #f38ba8; font-weight: bold; padding: 6px 16px;")
+        self.btn_start.setStyleSheet("""
+            QPushButton {
+                background-color: #a6e3a1;
+                font-weight: bold;
+                padding: 6px 16px;
+            }
+            QPushButton:disabled {
+                color: #7c7f87;
+                background-color: #dfe3ea;
+                border: 2px dashed #a5a9b5;
+            }
+        """)
+        self.btn_stop.setStyleSheet("""
+            QPushButton {
+                background-color: #f38ba8;
+                font-weight: bold;
+                padding: 6px 16px;
+            }
+            QPushButton:disabled {
+                color: #7c7f87;
+                background-color: #dfe3ea;
+                border: 2px dashed #a5a9b5;
+            }
+        """)
         self.btn_stop.setEnabled(False)
 
         toolbar.addWidget(self.btn_add_conn)
@@ -3792,6 +3864,18 @@ def main():
     palette.setColor(palette.ColorRole.Highlight, QColor("#bcc0cc"))
     palette.setColor(palette.ColorRole.HighlightedText, QColor("#4c4f69"))
     app.setPalette(palette)
+    app.setStyleSheet("""
+        QPushButton {
+            border: 1px solid #bcc0cc;
+            border-radius: 4px;
+            padding: 5px 10px;
+        }
+        QPushButton:disabled {
+            color: #7c7f87;
+            background-color: #dfe3ea;
+            border: 2px dashed #a5a9b5;
+        }
+    """)
 
     pg.setConfigOption("background", "#eff1f5")
     pg.setConfigOption("foreground", "#4c4f69")
